@@ -69,6 +69,10 @@ jobs:
           mkdir -p /tmp/za-clang
           for exe in clang clang++ llvm-ar llvm-ranlib ld.lld; do ln -sf "$(command -v "$exe-21")" "/tmp/za-clang/$exe"; done
           export PATH="/tmp/za-clang:$PATH"
+          cmake -S lib/hakkun/sail -B /tmp/za-sail-build -DCMAKE_C_COMPILER=/tmp/za-clang/clang -DCMAKE_CXX_COMPILER=/tmp/za-clang/clang++ -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+          cmake --build /tmp/za-sail-build -j 2
+          install -m 755 /tmp/za-sail-build/sail tools/sail
+          test -x tools/sail
           cmake -B build -DCLANG_PATH=/tmp/za-clang/clang -DCMAKE_BUILD_TYPE="MinSizeRel" -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain.cmake \
             -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_ASM_COMPILER=clang-21 -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-21" -DCMAKE_MODULE_LINKER_FLAGS="-fuse-ld=lld-21" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld-21"
           cmake --build build --target ZA_Debug_Tools_zip_atmosphere -j 2
