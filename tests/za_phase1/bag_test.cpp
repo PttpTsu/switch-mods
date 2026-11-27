@@ -1,0 +1,3 @@
+#include "bag_browser.h"
+#include <cassert>
+int main(){ using namespace za_bag; assert(classify("大师球","ITEMID_MASUTAABOORU")==1); assert(classify("伤药","")==2); assert(classify("橙橙果","")==3); assert(classify("文柚树果","")==3); assert(classify("火之石","")==5); assert(classify("招式学习器001","")==4); assert(classify("未知内容","")==8); Entry e{1,"ITEMID_MASUTAABOORU","大师球",1}; assert(matches(e,"大师",1)); assert(matches(e,"masutaa",0)); assert(matches(e,"1",1)); assert(!matches(e,"1",2)); assert(!matches(e,"11",0)); assert(!valid_id(0)&&valid_id(2634)&&!valid_id(2635)); assert(bounded_quantity(0)==1&&bounded_quantity(1000)==999); assert(!usable_name("ITEMNAME_1234")); }

@@ -26,6 +26,7 @@
 #include "externals/pml/personal/PersonalSystem.h"
 #include "imgui_ext.h"
 #include "flag_work.h"
+#include "bag_browser_ui.h"
 
 using namespace ui;
 
@@ -1142,55 +1143,22 @@ void setup_ui() {
         });
 
         _.CollapsingHeader([](CollapsingHeader &_) {
-            _.label = "Bag";
-            auto itemID = _.InputInt([](InputInt &_) {
-                _.label = "Item ID";
-                _.min = 1;
-                _.value = 1;
-                _.max = 2634;
-                if (is_version("2.0.0") || is_version("2.0.1") || is_version("2.0.2")) {
-                    _.max = 2684;
-                }
-            });
-            _.FunctionElement([itemID]() {
-                auto value = itemID->value;
-                auto str = ik::ItemId::names[value];
-                if (strlen(str) > 0) {
-                    ImGui::Text("%s", str);
-                } else {
-                    ImGui::Text("[INVALID ITEM: %d]", value);
-                }
-
-                ImGui::SameLine();
-
-                auto label = std::vformat((value < 1000) ? "ITEMNAME_{:03d}" : "ITEMNAME_{:04d}", std::make_format_args(value));
-                auto ptr = pe::text::lua::Text::GetText("itemname", label.c_str());
-                if (ptr.m_ptr == nullptr) {
-                    ImGui::Text("[null]");
-                } else {
-                    auto text = ptr.m_ptr->asString();
-                    ImGui::Text("%s", text.c_str());
-                }
-            });
-            _.Grid([itemID](Grid &_) {
-                _.columns = 3;
-                _.Button("Add 1##Items", [itemID]() {
-                    ik::event::IkkakuEventScriptCommand::AddItem(itemID->value, 1);
-                });
-                _.Button("Add 10##Items", [itemID]() {
-                    ik::event::IkkakuEventScriptCommand::AddItem(itemID->value, 10);
-                });
-                _.Button("Add 100##Items", [itemID]() {
-                    ik::event::IkkakuEventScriptCommand::AddItem(itemID->value, 100);
-                });
-                _.Button("Remove 1##Items", [itemID]() {
-                    ik::event::IkkakuEventScriptCommand::AddItem(itemID->value, -1);
-                });
-                _.Button("Remove 10##Items", [itemID]() {
-                    ik::event::IkkakuEventScriptCommand::AddItem(itemID->value, -10);
-                });
-                _.Button("Remove 100##Items", [itemID]() {
-                    ik::event::IkkakuEventScriptCommand::AddItem(itemID->value, -100);
+            _.label = "Bag / 背包";
+            _.FunctionElement([]() {
+                za_bag::render_browser([](za_bag::Entry& entry) -> bool {
+                    if (!za_bag::valid_id(entry.id)) return false;
+                    const char* raw = ik::ItemId::names[entry.id];
+                    if (!raw || !*raw) return false;
+                    entry.internal = raw;
+                    if (za_bag::has(za_bag::upper_ascii(entry.internal), {"DUMMY", "UNUSED", "RESERVED"})) return false;
+                    auto label = std::vformat(entry.id < 1000 ? "ITEMNAME_{:03d}" : "ITEMNAME_{:04d}", std::make_format_args(entry.id));
+                    auto text = pe::text::lua::Text::GetText("itemname", label.c_str());
+                    if (!text.m_ptr || !text.m_ptr->fields.m_buffer) return false;
+                    entry.name = text.m_ptr->asString();
+                    return true;
+                }, [](int id, int amount) {
+                    // Retain upstream's original AddItem ABI for signed removal.
+                    ik::event::IkkakuEventScriptCommand::AddItem(static_cast<uint32_t>(id), static_cast<uint32_t>(amount));
                 });
             });
         });

@@ -23,6 +23,10 @@
 
 #ifdef WITH_MIGU_FONT
 #include "fonts/migu_1p.h"
+#if __has_include("fonts/za_simplified_cn.h")
+#include "fonts/za_simplified_cn.h"
+#define ZA_HAVE_SC_FONT 1
+#endif
 #endif
 
 #define UBOSIZE 0x1000
@@ -431,6 +435,14 @@ namespace ImguiNvnBackend {
         ImFontConfig config;
         config.MergeMode = true;
 #ifdef WITH_MIGU_FONT
+#ifdef ZA_HAVE_SC_FONT
+        // Prefer simplified Chinese common glyphs. Keep the existing font for fallback.
+        ImFontConfig cnConfig = config;
+        cnConfig.OversampleH = 1;
+        cnConfig.OversampleV = 1;
+        io.Fonts->AddFontFromMemoryCompressedTTF(za_sc_compressed_data, za_sc_compressed_size, 18.0f, &cnConfig, za_sc_glyph_ranges);
+        Logger::log("Phase1: simplified Chinese glyphs loaded.\n");
+#endif
         io.Fonts->AddFontFromMemoryCompressedTTF(&migu_1p_compressed_data, migu_1p_compressed_size, 18.0f, &config, io.Fonts->GetGlyphRangesJapanese());
         io.Fonts->AddFontFromMemoryCompressedTTF(&migu_1p_compressed_data, migu_1p_compressed_size, 18.0f, &config, io.Fonts->GetGlyphRangesChineseFull());
 #endif

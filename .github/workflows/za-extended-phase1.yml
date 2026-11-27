@@ -1,0 +1,91 @@
+name: Build ZA Extended Phase 1
+
+on: [workflow_dispatch]
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Project
+        uses: actions/checkout@v4.2.2
+        with:
+          submodules: recursive
+
+      - name: Install packages
+        run: |
+          sudo apt update
+          sudo apt install -y liblz4-dev cmake ninja-build fonts-noto-cjk autoconf automake libtool pkg-config
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Built STL
+        id: cache-stl
+        uses: actions/cache@v4
+        env:
+          cache-name: cache-stl
+        with:
+          path: lib/std
+          key: za-phase1-stl-831e232-clang21
+
+      - name: Cache Python venv
+        id: cache-py-venv
+        uses: actions/cache@v4
+        env:
+          cache-name: cache-py-venv
+        with:
+          path: .python_env
+          key: cache-py-venv
+
+      - name: Set up switch-tools
+        run: |
+          git clone https://github.com/switchbrew/switch-tools
+          cd switch-tools
+          ./autogen.sh
+          ./configure
+          make -j $(nproc)
+
+      - name: Set up Clang
+        run: |
+          wget https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt install -y clang-21 llvm-21 lld-21 libclang-21-dev llvm-21-dev libc++-21-dev
+
+      - name: Generate Chinese font and test bag browser
+        run: |
+          python -m pip install fonttools
+          python tools/za_phase1_font.py
+          g++ -std=c++17 -fsyntax-only -Ilib/imgui -Isrc/pokemon_za/mod_debug_tools/src tests/za_phase1/ui_syntax.cpp
+          g++ -std=c++17 -Ilib/imgui -Isrc/pokemon_za/mod_debug_tools/src tests/za_phase1/bag_test.cpp -o /tmp/bag-model
+          /tmp/bag-model
+
+      - name: Build Project
+        run: |
+          export SWITCHTOOLS=$(pwd)/switch-tools
+          mkdir -p /tmp/za-clang
+          for exe in clang clang++ llvm-ar llvm-ranlib ld.lld; do ln -sf "$(command -v "$exe-21")" "/tmp/za-clang/$exe"; done
+          export PATH="/tmp/za-clang:$PATH"
+          cmake -B build -DCLANG_PATH=/tmp/za-clang/clang -DCMAKE_BUILD_TYPE="MinSizeRel" -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain.cmake \
+            -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_ASM_COMPILER=clang-21 -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-21" -DCMAKE_MODULE_LINKER_FLAGS="-fuse-ld=lld-21" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld-21"
+          cmake --build build --target ZA_Debug_Tools_zip_atmosphere -j 2
+
+      - name: Package for RECOMP
+        run: |
+          mkdir -p /tmp/za-recomp-phase1
+          unzip -q build/zips/ZA_Debug_Tools_atmosphere.zip -d /tmp/za-recomp-phase1
+          cp LICENSE /tmp/za-recomp-phase1/atmosphere/contents/0100F43008C44000/UPSTREAM-LICENSE.txt
+          cp /usr/share/doc/fonts-noto-cjk/copyright /tmp/za-recomp-phase1/atmosphere/contents/0100F43008C44000/FONT-LICENSE.txt
+          cd /tmp/za-recomp-phase1/atmosphere/contents/0100F43008C44000
+          test -s exefs/subsdk9 && test -d romfs
+          zip -r "$GITHUB_WORKSPACE/ZA_Debug_Tools_Extended_Phase1_TEST.zip" exefs romfs UPSTREAM-LICENSE.txt FONT-LICENSE.txt
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZA-Extended-Phase1-TEST
+          path: ZA_Debug_Tools_Extended_Phase1_TEST.zip
+          if-no-files-found: error
