@@ -75,7 +75,7 @@ jobs:
           test -x tools/sail
           sed -i 's/mbedtls_x509_time now;/mbedtls_x509_time now = { 0 };/' lib/mbedtls/library/x509_crt.c
           grep -F 'mbedtls_x509_time now = { 0 };' lib/mbedtls/library/x509_crt.c
-          cmake -B build -DMBEDTLS_FATAL_WARNINGS=OFF -DCLANG_PATH=/tmp/za-clang/clang -DCMAKE_BUILD_TYPE="MinSizeRel" -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain.cmake \
+          cmake -B build -DMBEDTLS_FATAL_WARNINGS=OFF -DCLANG_PATH=/tmp/za-clang/clang -DCMAKE_BUILD_TYPE="RelWithDebInfo" -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain.cmake \
             -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 -DCMAKE_ASM_COMPILER=clang-21 -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld-21" -DCMAKE_MODULE_LINKER_FLAGS="-fuse-ld=lld-21" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld-21"
           cmake --build build --target ZA_Debug_Tools_zip_atmosphere -j 2
 
