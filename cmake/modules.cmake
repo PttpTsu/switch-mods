@@ -306,7 +306,7 @@ function(create_mod_variant module variant title_id game)
 
     target_link_options(${variant} PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}/sail_output_${variant}/datablocks.o"
-        "${CMAKE_CURRENT_BINARY_DIR}/sail_output_${variant}/fakesymbols.so"
+        "-Wl,--Bdynamic,${CMAKE_CURRENT_BINARY_DIR}/sail_output_${variant}/fakesymbols.so"
         "${CMAKE_CURRENT_BINARY_DIR}/sail_output_${variant}/symboldb.o"
     )
 
