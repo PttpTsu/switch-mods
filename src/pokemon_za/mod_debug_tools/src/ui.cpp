@@ -458,6 +458,10 @@ void setup_ui() {
         _.FunctionElement([partyIdx]() {
             auto i = partyIdx->value;
             auto party = cmn::GameData::GetPlayerParty();
+            // The player party can be absent while loading or changing scenes.
+            if (!party.m_ptr || !party.m_ptr->vtable || !party.m_ptr->vtable->GetMemberPtr) {
+                return;
+            }
             auto param = party.m_ptr->GetMemberPtr(i);
             if (param.m_ptr == nullptr) {
                 return;
@@ -1063,6 +1067,10 @@ void setup_ui() {
             _.FunctionElement([partyIdx]() {
                 auto i = partyIdx->value;
                 auto party = cmn::GameData::GetPlayerParty();
+                // The player party can be absent while loading or changing scenes.
+                if (!party.m_ptr || !party.m_ptr->vtable || !party.m_ptr->vtable->GetMemberPtr) {
+                    return;
+                }
                 auto param = party.m_ptr->GetMemberPtr(i);
                 if (param.m_ptr == nullptr) {
                     return;
