@@ -35,6 +35,9 @@ void setIsExpShareOn(bool value);
 void setExpMultiplier(int value);
 void setExpMultiplierInvert(bool value);
 void setAlwaysMaxEnergy(bool value);
+bool phase2PartyHpAvailable();
+const char* phase2PartyHpStatus();
+void setPhase2PartyHp(bool enabled);
 
 namespace ik::ItemId {
     extern char* names[2635];
@@ -999,6 +1002,16 @@ void setup_ui() {
             });
             _.Checkbox("Always Max Mega Energy", [](bool it){
                 setAlwaysMaxEnergy(it);
+            });
+            _.FunctionElement([]() {
+                static bool enabled = false;
+                if (!phase2PartyHpAvailable()) {
+                    ImGui::Text("Phase 2A HP: %s", phase2PartyHpStatus());
+                    return;
+                }
+                if (ImGui::Checkbox("Party HP protection / 队伍不掉血", &enabled)) {
+                    setPhase2PartyHp(enabled);
+                }
             });
         });
 

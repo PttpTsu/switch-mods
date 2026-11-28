@@ -1,5 +1,10 @@
 #include <hook_util.h>
 #include <hk/hook/Trampoline.h>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <logger/logger.h>
+#include "externals/cmn/GameData.h"
 #include "externals/pml/battle/Exp.h"
 #include "externals/pml/Capture.h"
 #include "externals/pml/pokepara/InitialSpec.h"
@@ -103,9 +108,96 @@ HkTrampoline<void, ik::TrainerComponent*, float> MegaEnergySetHook = hk::hook::t
     }
 });
 
+// Phase 2A: protect only the current player's party from HP subtraction.
+// Do not patch the serialized CoreDataBlockB write (that would redirect it).
+namespace {
+    constexpr uintptr_t kDamageEntry = 0x00E420C0;
+    constexpr uintptr_t kDamageSubtract = 0x00E42148;
+    constexpr uintptr_t kDamageTail = 0x00E42160;
+    constexpr uintptr_t kOriginalHpWrite = 0x00E52008;
+    constexpr unsigned char kBuildId[16] = {
+        0xB1, 0xF1, 0x2F, 0xD9, 0x19, 0xEA, 0xE8, 0x6A,
+        0xB8, 0xA9, 0x78, 0x31, 0x76, 0x77, 0xE6, 0x4B
+    };
+    bool hpProtection = false;
+    bool hpHookReady = false;
+    bool checkingParty = false;
+    const char* hpHookStatus = "not initialized";
+
+    struct PartyCheckGuard {
+        ~PartyCheckGuard() { __atomic_clear(&checkingParty, __ATOMIC_RELEASE); }
+    };
+
+    bool isCurrentPlayerPartyMember(const void* self) {
+        if (!self || __atomic_test_and_set(&checkingParty, __ATOMIC_ACQUIRE))
+            return false;
+        PartyCheckGuard guard;
+        auto party = cmn::GameData::GetPlayerParty();
+        if (!party.m_ptr || !party.m_ptr->vtable || !party.m_ptr->vtable->GetMemberPtr)
+            return false;
+        for (int i = 0; i < 6; ++i) {
+            auto member = party.m_ptr->GetMemberPtr(i);
+            if (member.m_ptr && member.m_ptr->fields.m_pp &&
+                static_cast<const void*>(member.m_ptr->fields.m_pp) == self)
+                return true;
+        }
+        return false;
+    }
+
+    HkTrampoline<void, void*, uint32_t> PartyDamageHook = hk::hook::trampoline([](void* self, uint32_t damage) {
+        if (damage != 0 && __atomic_load_n(&hpProtection, __ATOMIC_ACQUIRE) &&
+            isCurrentPlayerPartyMember(self)) {
+            damage = 0;
+        }
+        PartyDamageHook.orig(self, damage);
+    });
+
+    void installPartyDamageHook() {
+        auto* module = hk::ro::getMainModule();
+        if (!module || !module->getBuildId() ||
+            std::memcmp(module->getBuildId(), kBuildId, sizeof(kBuildId)) != 0 ||
+            module->text().size() < kOriginalHpWrite + sizeof(uint32_t)) {
+            __atomic_store_n(&hpHookStatus, "unsupported build", __ATOMIC_RELEASE);
+            return;
+        }
+        const auto base = module->text().start();
+        const auto readWord = [base](uintptr_t offset) {
+            return *reinterpret_cast<const uint32_t*>(base + offset);
+        };
+        if (readWord(kDamageEntry) != 0xA9BD7BFD ||
+            readWord(kDamageEntry + 4) != 0xF9000BF5 ||
+            readWord(kDamageEntry + 8) != 0xA9024FF4 ||
+            readWord(kDamageEntry + 12) != 0x910003FD ||
+            readWord(kDamageSubtract) != 0x6B140108 ||
+            readWord(kDamageTail) != 0x14003F58 ||
+            readWord(kOriginalHpWrite) != 0x91002108) {
+            __atomic_store_n(&hpHookStatus, "instruction mismatch", __ATOMIC_RELEASE);
+            return;
+        }
+        const auto result = PartyDamageHook.installAtOffset(module, kDamageEntry);
+        __atomic_store_n(&hpHookStatus, result.succeeded() ? "ready" : "hook install failed", __ATOMIC_RELEASE);
+        __atomic_store_n(&hpHookReady, result.succeeded(), __ATOMIC_RELEASE);
+    }
+}
+
+bool phase2PartyHpAvailable() {
+    return __atomic_load_n(&hpHookReady, __ATOMIC_ACQUIRE);
+}
+
+const char* phase2PartyHpStatus() {
+    return __atomic_load_n(&hpHookStatus, __ATOMIC_ACQUIRE);
+}
+
+void setPhase2PartyHp(bool enabled) {
+    const bool active = enabled && phase2PartyHpAvailable();
+    __atomic_store_n(&hpProtection, active, __ATOMIC_RELEASE);
+    Logger::log("Phase2A party HP protection: %s\n", active ? "on" : "off");
+}
+
 void battle_hooks() {
     CaptureHook.installAtPtr(pun<void*>(&pml::Capture::Judge));
     ExpCalcHook.installAtPtr(&pml::battle::Exp::CalcExp);
     ChangeEncounterHook.installAtPtr(pun<void*>(&pml::pokepara::InitialSpec::FixInitSpec));
     MegaEnergySetHook.installAtPtr(pun<void*>(&ik::TrainerComponent::SetMegaEnergy));
+    installPartyDamageHook();
 }
