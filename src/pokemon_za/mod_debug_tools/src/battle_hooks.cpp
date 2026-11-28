@@ -1,5 +1,7 @@
 #include <hook_util.h>
 #include <hk/hook/Trampoline.h>
+#include <hk/diag/diag.h>
+#include <hk/ro/RoUtil.h>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -153,28 +155,58 @@ namespace {
     });
 
     void installPartyDamageHook() {
-        auto* module = hk::ro::getMainModule();
-        if (!module || !module->getBuildId() ||
-            std::memcmp(module->getBuildId(), kBuildId, sizeof(kBuildId)) != 0 ||
-            module->text().size() < kOriginalHpWrite + sizeof(uint32_t)) {
+        // RECOMP may omit rtld from the auto-load list. Select by Build ID,
+        // not the fixed module index used on the console.
+        const hk::ro::RoModule* module = nullptr;
+        for (size_t i = 0; i < hk::ro::getNumModules(); ++i) {
+            const auto* candidate = hk::ro::getModuleByIndex(static_cast<int>(i));
+            if (!candidate || !candidate->getBuildId() ||
+                std::memcmp(candidate->getBuildId(), kBuildId, sizeof(kBuildId)) != 0)
+                continue;
+            if (module) {
+                hk::diag::logLine("Phase2A HP: duplicate matching Build ID; skipped");
+                __atomic_store_n(&hpHookStatus, "ambiguous build", __ATOMIC_RELEASE);
+                return;
+            }
+            module = candidate;
+            hk::diag::logLine("Phase2A HP: matched module %zu, text base 0x%zx, size 0x%zx",
+                i, static_cast<size_t>(module->text().start()), static_cast<size_t>(module->text().size()));
+        }
+        if (!module) {
+            hk::diag::logLine("Phase2A HP: no matching game Build ID");
             __atomic_store_n(&hpHookStatus, "unsupported build", __ATOMIC_RELEASE);
+            return;
+        }
+        if (module->text().size() < kOriginalHpWrite + sizeof(uint32_t)) {
+            hk::diag::logLine("Phase2A HP: text section too small");
+            __atomic_store_n(&hpHookStatus, "text range mismatch", __ATOMIC_RELEASE);
             return;
         }
         const auto base = module->text().start();
         const auto readWord = [base](uintptr_t offset) {
             return *reinterpret_cast<const uint32_t*>(base + offset);
         };
-        if (readWord(kDamageEntry) != 0xA9BD7BFD ||
-            readWord(kDamageEntry + 4) != 0xF9000BF5 ||
-            readWord(kDamageEntry + 8) != 0xA9024FF4 ||
-            readWord(kDamageEntry + 12) != 0x910003FD ||
-            readWord(kDamageSubtract) != 0x6B140108 ||
-            readWord(kDamageTail) != 0x14003F58 ||
-            readWord(kOriginalHpWrite) != 0x91002108) {
-            __atomic_store_n(&hpHookStatus, "instruction mismatch", __ATOMIC_RELEASE);
-            return;
+        const struct { uintptr_t offset; uint32_t word; } checks[] = {
+            {kDamageEntry, 0xA9BD7BFD},
+            {kDamageEntry + 4, 0xF9000BF5},
+            {kDamageEntry + 8, 0xA9024FF4},
+            {kDamageEntry + 12, 0x910003FD},
+            {kDamageSubtract, 0x6B140108},
+            {kDamageTail, 0x14003F58},
+            {kOriginalHpWrite, 0x91002108},
+        };
+        for (const auto& check : checks) {
+            const auto actual = readWord(check.offset);
+            if (actual != check.word) {
+                hk::diag::logLine("Phase2A HP: instruction mismatch +0x%zx expected %08x got %08x",
+                    static_cast<size_t>(check.offset), check.word, actual);
+                __atomic_store_n(&hpHookStatus, "instruction mismatch", __ATOMIC_RELEASE);
+                return;
+            }
         }
         const auto result = PartyDamageHook.installAtOffset(module, kDamageEntry);
+        hk::diag::logLine("Phase2A HP: hook installation %s (result 0x%x)",
+            result.succeeded() ? "ready" : "failed", result.getValue());
         __atomic_store_n(&hpHookStatus, result.succeeded() ? "ready" : "hook install failed", __ATOMIC_RELEASE);
         __atomic_store_n(&hpHookReady, result.succeeded(), __ATOMIC_RELEASE);
     }
