@@ -1085,7 +1085,7 @@ void setup_ui() {
                     ImGui::TextUnformatted("Safe editor: v2.0.2 only.");
                     return;
                 }
-                ImGui::TextWrapped("Phase 2A.1: edit outside battle, while standing still. Species/forms are read-only.");
+                ImGui::TextWrapped("Phase 2A.3: edit outside battle, while standing still. Level, shiny and alpha restored. Species/forms read-only.");
                 if (ImGui::Button("Refresh party / 刷新队伍")) {
                     auto party = cmn::GameData::GetPlayerParty();
                     for (int j = 0; j < 6; ++j) {
@@ -1140,7 +1140,7 @@ void setup_ui() {
                                     pokemonName = speciesName(a.monsno);
                                     slotNames[slot] = std::format("{}: {} Lv.{}", slot + 1, pokemonName, unsigned(next.calc.level));
                                     baseline = next;
-                                    draft = read_stats(baseline.decoded);
+                                    draft = read_stats(baseline);
                                     loadedSlot = slot;
                                     loadedAccessor = reinterpret_cast<uintptr_t>(acc);
                                     status = "Loaded. Edits are local until Apply.";
@@ -1155,7 +1155,12 @@ void setup_ui() {
                 ImGui::Text("Species: %u / Form: %u / Lv: %u", unsigned(a.monsno), unsigned(a.formno), unsigned(baseline.calc.level));
                 ImGui::Text("%s", pokemonName.c_str());
                 auto& b = baseline.decoded.GetCoreDataBlockB();
-                ImGui::Text("Alpha: %s / Sex: %s / Ability: %u (read-only)", a.isOybn ? "Yes" : "No", a.sex < 3 ? SEX_LIST[a.sex] : "Unknown", unsigned(a.ability));
+                ImGui::Text("Sex: %s / Ability: %u (read-only)", a.sex < 3 ? SEX_LIST[a.sex] : "Unknown", unsigned(a.ability));
+                ImGui::InputInt("Level / 等级", &draft.level, 1, 5);
+                draft.level = std::clamp(draft.level, 1, 100);
+                ImGui::Checkbox("Shiny / 闪光", &draft.shiny);
+                ImGui::SameLine();
+                ImGui::Checkbox("Alpha / 头目", &draft.alpha);
                 if (ImGui::TreeNode("Moves / 招式 (read-only)")) {
                     for (int j = 0; j < 4; ++j) {
                         auto name = textName("wazaname", std::format("WAZANAME_{:03d}", unsigned(b.waza[j])), std::format("Move {}", unsigned(b.waza[j])));
@@ -1179,7 +1184,7 @@ void setup_ui() {
                 ImGui::SameLine();
                 if (ImGui::Button("All EV = 252")) for (int& v : draft.ev) v = 252;
                 ImGui::SameLine();
-                if (ImGui::Button("Reset draft")) { draft = read_stats(baseline.decoded); confirmed = false; }
+                if (ImGui::Button("Reset draft")) { draft = read_stats(baseline); confirmed = false; }
                 if (ImGui::BeginTable("party_stats", 3, ImGuiTableFlags_BordersInnerV)) {
                     ImGui::TableSetupColumn("Stat"); ImGui::TableSetupColumn("IV"); ImGui::TableSetupColumn("EV");
                     ImGui::TableHeadersRow();
@@ -1199,10 +1204,10 @@ void setup_ui() {
                 int total = 0; for (int v : draft.ev) total += v;
                 ImGui::Text("EV total: %d (no total cap)", total);
                 ImGui::Checkbox("I am outside battle and have a save backup", &confirmed);
-                const bool dirty = !equal(read_stats(baseline.decoded), draft);
+                const bool dirty = !equal(read_stats(baseline), draft);
                 const bool legal = valid(draft);
                 if (!dirty) ImGui::TextWrapped("No changes / 尚未修改数值");
-                else if (!legal) ImGui::TextWrapped("Invalid draft / IV, EV or nature out of range");
+                else if (!legal) ImGui::TextWrapped("Invalid draft / IV, EV, nature or level out of range");
                 else if (!confirmed) ImGui::TextWrapped("Confirm backup before applying.");
                 else ImGui::TextWrapped("Ready to apply / 可以提交");
                 ImGui::BeginDisabled(!confirmed || !legal || !dirty);
