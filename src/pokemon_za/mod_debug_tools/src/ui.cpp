@@ -1060,7 +1060,7 @@ void setup_ui() {
         });
 
         _.CollapsingHeader([](CollapsingHeader &_) {
-            _.label = "Party / 队伍 (Safe IV/EV)";
+            _.label = "Party / 队伍 (Safe Editor)";
             _.FunctionElement([]() {
                 using namespace za_party_stats;
                 static int slot = 0;
@@ -1068,18 +1068,53 @@ void setup_ui() {
                 static uintptr_t loadedAccessor = 0;
                 static Snapshot baseline{};
                 static Stats draft{};
-                static const char* status = "Load a Pokemon to edit IV/EV.";
+                static const char* status = "Select a Pokemon and load its data.";
                 static bool confirmed = false;
+                static std::string slotNames[6];
+                static std::string pokemonName;
+                auto textName = [](const char* file, const std::string& key, const std::string& fallback) {
+                    auto t = pe::text::lua::Text::GetText(file, key.c_str());
+                    if (!t.m_ptr || !t.m_ptr->fields.m_buffer) return fallback;
+                    auto name = t.m_ptr->asString();
+                    return name.empty() ? fallback : name;
+                };
+                auto speciesName = [&](unsigned id) {
+                    return textName("monsname", std::format("MONSNAME_{:03d}", id), std::format("Species {}", id));
+                };
                 if (!is_version("2.0.2")) {
                     ImGui::TextUnformatted("Safe editor: v2.0.2 only.");
                     return;
                 }
                 ImGui::TextWrapped("Phase 2A.1: edit outside battle, while standing still. Species/forms are read-only.");
-                if (ImGui::SliderInt("Party index", &slot, 0, 5)) {
-                    loadedSlot = -1;
-                    confirmed = false;
+                if (ImGui::Button("Refresh party / 刷新队伍")) {
+                    auto party = cmn::GameData::GetPlayerParty();
+                    for (int j = 0; j < 6; ++j) {
+                        slotNames[j] = std::format("{}: unavailable", j + 1);
+                        if (!party.m_ptr || !party.m_ptr->vtable || !party.m_ptr->vtable->GetMemberPtr) continue;
+                        auto member = party.m_ptr->GetMemberPtr(j);
+                        if (!member.m_ptr || !member.m_ptr->fields.m_pp) continue;
+                        auto pp = member.m_ptr->fields.m_pp->castTo<CoreParam>();
+                        Snapshot snap{};
+                        if (!snapshot(pp->fields.m_accessor, snap)) continue;
+                        auto& a = snap.decoded.GetCoreDataBlockA();
+                        if (snap.decoded.GetCoreDataBlockB().egg || a.monsno < 1 || a.monsno > 1025 || a.formno > 27 ||
+                            !pml::personal::PersonalSystem::CheckPokeExist(a.monsno, a.formno)) continue;
+                        slotNames[j] = std::format("{}: {} Lv.{}", j + 1, speciesName(a.monsno), unsigned(snap.calc.level));
+                    }
                 }
-                if (ImGui::Button("Load / Reload")) {
+                bool loadRequested = false;
+                std::string preview = slotNames[slot].empty() ? std::format("Slot {}", slot + 1) : slotNames[slot];
+                if (ImGui::BeginCombo("Pokemon / 宝可梦", preview.c_str())) {
+                    for (int j = 0; j < 6; ++j) {
+                        auto label = slotNames[j].empty() ? std::format("Slot {}", j + 1) : slotNames[j];
+                        if (ImGui::Selectable(label.c_str(), slot == j)) {
+                            slot = j; loadRequested = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                if (ImGui::Button("Load / Reload")) loadRequested = true;
+                if (loadRequested) {
                     loadedSlot = -1;
                     confirmed = false;
                     auto party = cmn::GameData::GetPlayerParty();
@@ -1102,6 +1137,8 @@ void setup_ui() {
                                     !pml::personal::PersonalSystem::CheckPokeExist(a.monsno, a.formno)) {
                                     status = "Egg or unsupported species/form; no data changed.";
                                 } else {
+                                    pokemonName = speciesName(a.monsno);
+                                    slotNames[slot] = std::format("{}: {} Lv.{}", slot + 1, pokemonName, unsigned(next.calc.level));
                                     baseline = next;
                                     draft = read_stats(baseline.decoded);
                                     loadedSlot = slot;
@@ -1116,8 +1153,31 @@ void setup_ui() {
                 if (loadedSlot != slot) return;
                 auto& a = baseline.decoded.GetCoreDataBlockA();
                 ImGui::Text("Species: %u / Form: %u / Lv: %u", unsigned(a.monsno), unsigned(a.formno), unsigned(baseline.calc.level));
-                static const char* labels[] = {"HP", "ATK", "DEF", "SPE", "SpA", "SpD"};
+                ImGui::Text("%s", pokemonName.c_str());
+                auto& b = baseline.decoded.GetCoreDataBlockB();
+                ImGui::Text("Alpha: %s / Sex: %s / Ability: %u (read-only)", a.isOybn ? "Yes" : "No", a.sex < 3 ? SEX_LIST[a.sex] : "Unknown", unsigned(a.ability));
+                if (ImGui::TreeNode("Moves / 招式 (read-only)")) {
+                    for (int j = 0; j < 4; ++j) {
+                        auto name = textName("wazaname", std::format("WAZANAME_{:03d}", unsigned(b.waza[j])), std::format("Move {}", unsigned(b.waza[j])));
+                        ImGui::Text("%d. %s", j + 1, name.c_str());
+                    }
+                    ImGui::TreePop();
+                }
+                static std::string natureNames[25];
+                static bool natureNamesReady = false;
+                if (!natureNamesReady) {
+                    for (int j = 0; j < 25; ++j) natureNames[j] = textName("seikaku", std::format("SEIKAKU_{:03d}", j), std::format("Nature {}", j));
+                    natureNamesReady = true;
+                }
+                const char* naturePreview = draft.natureMint >= 0 && draft.natureMint < 25 ? natureNames[draft.natureMint].c_str() : "Invalid nature";
+                if (ImGui::BeginCombo("Stat nature / 性格修正", naturePreview)) {
+                    for (int j = 0; j < 25; ++j) if (ImGui::Selectable(natureNames[j].c_str(), draft.natureMint == j)) draft.natureMint = j;
+                    ImGui::EndCombo();
+                }
+                static const char* labels[] = {"HP", "攻击 ATK", "防御 DEF", "速度 SPE", "特攻 SpA", "特防 SpD"};
                 if (ImGui::Button("All IV = 31")) for (int& v : draft.iv) v = 31;
+                ImGui::SameLine();
+                if (ImGui::Button("All EV = 252")) for (int& v : draft.ev) v = 252;
                 ImGui::SameLine();
                 if (ImGui::Button("Reset draft")) { draft = read_stats(baseline.decoded); confirmed = false; }
                 if (ImGui::BeginTable("party_stats", 3, ImGuiTableFlags_BordersInnerV)) {
@@ -1137,10 +1197,16 @@ void setup_ui() {
                     ImGui::EndTable();
                 }
                 int total = 0; for (int v : draft.ev) total += v;
-                ImGui::Text("EV total: %d / 510", total);
+                ImGui::Text("EV total: %d (no total cap)", total);
                 ImGui::Checkbox("I am outside battle and have a save backup", &confirmed);
-                ImGui::BeginDisabled(!confirmed || !valid(draft) || equal(read_stats(baseline.decoded), draft));
-                if (ImGui::Button("Apply IV/EV once")) {
+                const bool dirty = !equal(read_stats(baseline.decoded), draft);
+                const bool legal = valid(draft);
+                if (!dirty) ImGui::TextWrapped("No changes / 尚未修改数值");
+                else if (!legal) ImGui::TextWrapped("Invalid draft / IV, EV or nature out of range");
+                else if (!confirmed) ImGui::TextWrapped("Confirm backup before applying.");
+                else ImGui::TextWrapped("Ready to apply / 可以提交");
+                ImGui::BeginDisabled(!confirmed || !legal || !dirty);
+                if (ImGui::Button("Apply changes / 应用修改")) {
                     confirmed = false;
                     auto party = cmn::GameData::GetPlayerParty();
                     status = "Party or selected Pokemon changed. Reload.";

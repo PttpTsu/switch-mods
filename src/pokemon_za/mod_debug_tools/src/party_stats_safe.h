@@ -14,7 +14,7 @@ using pml::pokepara::CoreParam;
 static_assert(sizeof(CoreData) == 0x148);
 static_assert(sizeof(CalcData) == 0x10);
 
-struct Stats { int iv[6]{}; int ev[6]{}; };
+struct Stats { int iv[6]{}; int ev[6]{}; int natureMint{}; };
 struct Snapshot {
     CoreData raw{};
     CoreData decoded{};
@@ -78,19 +78,18 @@ inline Stats read_stats(CoreData& core) {
     auto& b = core.GetCoreDataBlockB();
     Stats s{{int(b.ivHp), int(b.ivAtk), int(b.ivDef), int(b.ivSpd), int(b.ivSpAtk), int(b.ivSpDef)}, {}};
     for (int j = 0; j < 6; ++j) s.ev[j] = a.ev[j];
+    s.natureMint = a.natureMint;
     return s;
 }
 inline bool valid(const Stats& s) {
-    int total = 0;
     for (int j = 0; j < 6; ++j) {
         if (s.iv[j] < 0 || s.iv[j] > 31 || s.ev[j] < 0 || s.ev[j] > 252) return false;
-        total += s.ev[j];
     }
-    return total <= 510;
+    return s.natureMint >= 0 && s.natureMint < 25;
 }
 inline bool equal(const Stats& a, const Stats& b) {
     for (int j=0; j<6; ++j) if (a.iv[j] != b.iv[j] || a.ev[j] != b.ev[j]) return false;
-    return true;
+    return a.natureMint == b.natureMint;
 }
 inline void write_stats(CoreData& core, const Stats& s) {
     auto& a = core.GetCoreDataBlockA();
@@ -98,6 +97,7 @@ inline void write_stats(CoreData& core, const Stats& s) {
     b.ivHp = s.iv[0]; b.ivAtk = s.iv[1]; b.ivDef = s.iv[2];
     b.ivSpd = s.iv[3]; b.ivSpAtk = s.iv[4]; b.ivSpDef = s.iv[5];
     for (int j = 0; j < 6; ++j) a.ev[j] = uint8_t(s.ev[j]);
+    a.natureMint = uint8_t(s.natureMint);
 }
 
 // Do not call while battling/loading. Native fast-mode is NOT a lock held
