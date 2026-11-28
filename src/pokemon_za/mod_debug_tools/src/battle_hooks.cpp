@@ -117,6 +117,7 @@ namespace {
     constexpr uintptr_t kDamageSubtract = 0x00E42148;
     constexpr uintptr_t kDamageTail = 0x00E42160;
     constexpr uintptr_t kOriginalHpWrite = 0x00E52008;
+    constexpr uintptr_t kHpSetterEntry = 0x00E51EC0;
     constexpr unsigned char kBuildId[16] = {
         0xB1, 0xF1, 0x2F, 0xD9, 0x19, 0xEA, 0xE8, 0x6A,
         0xB8, 0xA9, 0x78, 0x31, 0x76, 0x77, 0xE6, 0x4B
@@ -130,6 +131,9 @@ namespace {
     uint32_t hpDiagNonzero = 0;
     uint32_t hpDiagMatched = 0;
     uint32_t hpDiagUnmatched = 0;
+    uint32_t hpSetterCalls = 0;
+    uint32_t hpSetterZero = 0;
+    bool hpSetterReady = false;
 
     void logHpDiag(const char* event) {
         hk::diag::logLine("Phase2A HP diag %s: calls=%u nonzero=%u matched=%u unmatched=%u",
@@ -138,6 +142,10 @@ namespace {
             __atomic_load_n(&hpDiagNonzero, __ATOMIC_RELAXED),
             __atomic_load_n(&hpDiagMatched, __ATOMIC_RELAXED),
             __atomic_load_n(&hpDiagUnmatched, __ATOMIC_RELAXED));
+        hk::diag::logLine("Phase2A HP setter diag %s: ready=%u calls=%u zero=%u",
+            event, static_cast<unsigned>(__atomic_load_n(&hpSetterReady, __ATOMIC_ACQUIRE)),
+            __atomic_load_n(&hpSetterCalls, __ATOMIC_RELAXED),
+            __atomic_load_n(&hpSetterZero, __ATOMIC_RELAXED));
     }
 
     struct PartyCheckGuard {
@@ -175,13 +183,26 @@ namespace {
                     hk::diag::logLine("Phase2A HP diag hit %u: self=0x%zx damage=%u matched=%u",
                         call, reinterpret_cast<size_t>(self), damage, static_cast<unsigned>(matched));
                 }
-                if (matched)
-                    damage = 0;
+                // Diagnostic-only build: never change the incoming damage.
             } else if (call <= 8u) {
                 hk::diag::logLine("Phase2A HP diag hit %u: zero damage", call);
             }
         }
         PartyDamageHook.orig(self, damage);
+    });
+
+    // Accessor HP setter: observe arguments only, do not dereference self,
+    // change HP, or call any extra game APIs from this hook.
+    HkTrampoline<void, void*, uint32_t> HpSetterProbe = hk::hook::trampoline([](void* self, uint32_t hp) {
+        if (__atomic_load_n(&hpProtection, __ATOMIC_ACQUIRE)) {
+            const auto call = __atomic_add_fetch(&hpSetterCalls, 1u, __ATOMIC_RELAXED);
+            if (hp == 0)
+                __atomic_add_fetch(&hpSetterZero, 1u, __ATOMIC_RELAXED);
+            if (call <= 32u)
+                hk::diag::logLine("Phase2A HP setter hit %u: accessor=0x%zx hp=%u",
+                    call, reinterpret_cast<size_t>(self), hp);
+        }
+        HpSetterProbe.orig(self, hp);
     });
 
     void installPartyDamageHook() {
@@ -224,6 +245,12 @@ namespace {
             {kDamageSubtract, 0x6B140108},
             {kDamageTail, 0x14003F58},
             {kOriginalHpWrite, 0x91002108},
+            {kHpSetterEntry, 0xA9BC7BFD},
+            {kHpSetterEntry + 4, 0xA9015FF8},
+            {kHpSetterEntry + 8, 0xA90257F6},
+            {kHpSetterEntry + 12, 0xA9034FF4},
+            {kHpSetterEntry + 24, 0x2A0103F5},
+            {kOriginalHpWrite + 4, 0x79006515},
         };
         for (const auto& check : checks) {
             const auto actual = readWord(check.offset);
@@ -238,7 +265,13 @@ namespace {
         hk::diag::logLine("Phase2A HP: hook installation %s (result 0x%x)",
             result.succeeded() ? "ready" : "failed", result.getValue());
         __atomic_store_n(&hpHookStatus, result.succeeded() ? "ready" : "hook install failed", __ATOMIC_RELEASE);
-        __atomic_store_n(&hpHookReady, result.succeeded(), __ATOMIC_RELEASE);
+        const auto setterResult = HpSetterProbe.installAtOffset(module, kHpSetterEntry);
+        hk::diag::logLine("Phase2A HP setter probe: %s (result 0x%x)",
+            setterResult.succeeded() ? "ready" : "failed", setterResult.getValue());
+        __atomic_store_n(&hpSetterReady, setterResult.succeeded(), __ATOMIC_RELEASE);
+        __atomic_store_n(&hpHookReady, result.succeeded() && setterResult.succeeded(), __ATOMIC_RELEASE);
+        __atomic_store_n(&hpHookStatus, result.succeeded() && setterResult.succeeded() ?
+            "ready" : "diagnostic hook install failed", __ATOMIC_RELEASE);
     }
 }
 
@@ -257,6 +290,8 @@ void setPhase2PartyHp(bool enabled) {
         __atomic_store_n(&hpDiagNonzero, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&hpDiagMatched, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&hpDiagUnmatched, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&hpSetterCalls, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&hpSetterZero, 0u, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&hpProtection, active, __ATOMIC_RELEASE);
     Logger::log("Phase2A party HP protection: %s\n", active ? "on" : "off");
