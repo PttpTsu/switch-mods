@@ -125,6 +125,20 @@ namespace {
     bool hpHookReady = false;
     bool checkingParty = false;
     const char* hpHookStatus = "not initialized";
+    // Diagnostic counters only: do not change the damage/ownership rules.
+    uint32_t hpDiagCalls = 0;
+    uint32_t hpDiagNonzero = 0;
+    uint32_t hpDiagMatched = 0;
+    uint32_t hpDiagUnmatched = 0;
+
+    void logHpDiag(const char* event) {
+        hk::diag::logLine("Phase2A HP diag %s: calls=%u nonzero=%u matched=%u unmatched=%u",
+            event,
+            __atomic_load_n(&hpDiagCalls, __ATOMIC_RELAXED),
+            __atomic_load_n(&hpDiagNonzero, __ATOMIC_RELAXED),
+            __atomic_load_n(&hpDiagMatched, __ATOMIC_RELAXED),
+            __atomic_load_n(&hpDiagUnmatched, __ATOMIC_RELAXED));
+    }
 
     struct PartyCheckGuard {
         ~PartyCheckGuard() { __atomic_clear(&checkingParty, __ATOMIC_RELEASE); }
@@ -147,9 +161,25 @@ namespace {
     }
 
     HkTrampoline<void, void*, uint32_t> PartyDamageHook = hk::hook::trampoline([](void* self, uint32_t damage) {
-        if (damage != 0 && __atomic_load_n(&hpProtection, __ATOMIC_ACQUIRE) &&
-            isCurrentPlayerPartyMember(self)) {
-            damage = 0;
+        if (__atomic_load_n(&hpProtection, __ATOMIC_ACQUIRE)) {
+            const auto call = __atomic_add_fetch(&hpDiagCalls, 1u, __ATOMIC_RELAXED);
+            if (damage != 0) {
+                __atomic_add_fetch(&hpDiagNonzero, 1u, __ATOMIC_RELAXED);
+                const bool matched = isCurrentPlayerPartyMember(self);
+                if (matched) {
+                    __atomic_add_fetch(&hpDiagMatched, 1u, __ATOMIC_RELAXED);
+                } else {
+                    __atomic_add_fetch(&hpDiagUnmatched, 1u, __ATOMIC_RELAXED);
+                }
+                if (call <= 8u) {
+                    hk::diag::logLine("Phase2A HP diag hit %u: self=0x%zx damage=%u matched=%u",
+                        call, reinterpret_cast<size_t>(self), damage, static_cast<unsigned>(matched));
+                }
+                if (matched)
+                    damage = 0;
+            } else if (call <= 8u) {
+                hk::diag::logLine("Phase2A HP diag hit %u: zero damage", call);
+            }
         }
         PartyDamageHook.orig(self, damage);
     });
@@ -222,8 +252,15 @@ const char* phase2PartyHpStatus() {
 
 void setPhase2PartyHp(bool enabled) {
     const bool active = enabled && phase2PartyHpAvailable();
+    if (active) {
+        __atomic_store_n(&hpDiagCalls, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&hpDiagNonzero, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&hpDiagMatched, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&hpDiagUnmatched, 0u, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&hpProtection, active, __ATOMIC_RELEASE);
     Logger::log("Phase2A party HP protection: %s\n", active ? "on" : "off");
+    logHpDiag(active ? "start" : "stop");
 }
 
 void battle_hooks() {
