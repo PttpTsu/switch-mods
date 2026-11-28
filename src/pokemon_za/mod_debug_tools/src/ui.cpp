@@ -27,6 +27,7 @@
 #include "imgui_ext.h"
 #include "flag_work.h"
 #include "bag_browser_ui.h"
+#include "party_stats_safe.h"
 
 using namespace ui;
 
@@ -467,10 +468,18 @@ void setup_ui() {
                 return;
             }
 
+            if (!is_version("2.0.2") || !param.m_ptr->fields.m_pp) return;
             auto pp = param.m_ptr->fields.m_pp->castTo<pml::pokepara::CoreParam>();
-            auto acc = pp->fields.m_accessor;
-
-            acc->StartFastMode();
+            za_party_stats::Snapshot snap{};
+            if (!za_party_stats::snapshot(pp->fields.m_accessor, snap)) {
+                ImGui::TextUnformatted("Party Inspector: data busy or invalid (read-only).");
+                return;
+            }
+            // Preserve the inspector UI, but all fields point at a local copy.
+            pml::pokepara::Accessor local{};
+            local.coreData = &snap.decoded;
+            local.calcData = &snap.calc;
+            auto* acc = &local;
 
             auto builder = Builder::single();
             builder.TextSeparator("CalcData");
@@ -569,7 +578,7 @@ void setup_ui() {
 
             builder.render();
 
-            acc->EndFastMode();
+            // No live encryption or writes in the inspector.
         });
     });
 
@@ -1051,115 +1060,104 @@ void setup_ui() {
         });
 
         _.CollapsingHeader([](CollapsingHeader &_) {
-            _.label = "Party";
-
-            static bool enabled = false;
-            static PokemonData s_partyData;
-            auto partyIdx = _.InputInt([](InputInt &_) {
-                _.min = 0;
-                _.value = 0;
-                _.max = 5;
-                _.label = "Party Index";
-            });
-            _.Checkbox("Enable", false, [](bool it) {
-                enabled = it;
-            });
-            _.FunctionElement([partyIdx]() {
-                auto i = partyIdx->value;
-                auto party = cmn::GameData::GetPlayerParty();
-                // The player party can be absent while loading or changing scenes.
-                if (!party.m_ptr || !party.m_ptr->vtable || !party.m_ptr->vtable->GetMemberPtr) {
+            _.label = "Party / 队伍 (Safe IV/EV)";
+            _.FunctionElement([]() {
+                using namespace za_party_stats;
+                static int slot = 0;
+                static int loadedSlot = -1;
+                static uintptr_t loadedAccessor = 0;
+                static Snapshot baseline{};
+                static Stats draft{};
+                static const char* status = "Load a Pokemon to edit IV/EV.";
+                static bool confirmed = false;
+                if (!is_version("2.0.2")) {
+                    ImGui::TextUnformatted("Safe editor: v2.0.2 only.");
                     return;
                 }
-                auto param = party.m_ptr->GetMemberPtr(i);
-                if (param.m_ptr == nullptr) {
-                    return;
+                ImGui::TextWrapped("Phase 2A.1: edit outside battle, while standing still. Species/forms are read-only.");
+                if (ImGui::SliderInt("Party index", &slot, 0, 5)) {
+                    loadedSlot = -1;
+                    confirmed = false;
                 }
-
-                auto pp = param.m_ptr->fields.m_pp->castTo<pml::pokepara::CoreParam>();
-                auto acc = pp->fields.m_accessor;
-
-                // Ensure correct block order
-                acc->StartFastMode();
-
-                auto& a = acc->GetCoreDataBlockA();
-                auto& b = acc->GetCoreDataBlockB();
-
-                auto isFixPressed = false;
-                if (acc->coreData->badEgg) {
-                    ImGui::Text("Bad Egg detected!");
-                    ImGui::SameLine();
-                    if (ImGui::Button("Fix")) {
-                        acc->coreData->badEgg = false;
-                        b.egg = false;
-                        isFixPressed = true;
+                if (ImGui::Button("Load / Reload")) {
+                    loadedSlot = -1;
+                    confirmed = false;
+                    auto party = cmn::GameData::GetPlayerParty();
+                    if (!party.m_ptr || !party.m_ptr->vtable || !party.m_ptr->vtable->GetMemberPtr) {
+                        status = "Party unavailable.";
+                    } else {
+                        auto member = party.m_ptr->GetMemberPtr(slot);
+                        if (!member.m_ptr || !member.m_ptr->fields.m_pp) {
+                            status = "Empty/unavailable slot.";
+                        } else {
+                            auto pp = member.m_ptr->fields.m_pp->castTo<CoreParam>();
+                            auto* acc = pp->fields.m_accessor;
+                            Snapshot next{};
+                            if (!snapshot(acc, next)) {
+                                status = "Busy, bad egg or checksum mismatch; no data changed.";
+                            } else {
+                                auto& a = next.decoded.GetCoreDataBlockA();
+                                auto& b = next.decoded.GetCoreDataBlockB();
+                                if (b.egg || a.monsno < 1 || a.monsno > 1025 || a.formno > 27 ||
+                                    !pml::personal::PersonalSystem::CheckPokeExist(a.monsno, a.formno)) {
+                                    status = "Egg or unsupported species/form; no data changed.";
+                                } else {
+                                    baseline = next;
+                                    draft = read_stats(baseline.decoded);
+                                    loadedSlot = slot;
+                                    loadedAccessor = reinterpret_cast<uintptr_t>(acc);
+                                    status = "Loaded. Edits are local until Apply.";
+                                }
+                            }
+                        }
                     }
                 }
-
-                s_partyData.forceShiny = pp->IsRare();
-                s_partyData.forceAlpha = a.isOybn;
-                s_partyData.species = a.monsno;
-                s_partyData.form = a.formno;
-                s_partyData.sex = a.sex;
-                s_partyData.ability = a.ability;
-                s_partyData.nature = a.natureMint;
-                s_partyData.level = acc->GetLevel();
-                auto oldLevel = s_partyData.level;
-                s_partyData.iv[0] = b.ivHp;
-                s_partyData.iv[1] = b.ivAtk;
-                s_partyData.iv[2] = b.ivDef;
-                s_partyData.iv[3] = b.ivSpd;
-                s_partyData.iv[4] = b.ivSpAtk;
-                s_partyData.iv[5] = b.ivSpDef;
-                for (int j = 0; j < 6; j++) {
-                    s_partyData.ev[j] = a.ev[j];
+                ImGui::TextWrapped("%s", status);
+                if (loadedSlot != slot) return;
+                auto& a = baseline.decoded.GetCoreDataBlockA();
+                ImGui::Text("Species: %u / Form: %u / Lv: %u", unsigned(a.monsno), unsigned(a.formno), unsigned(baseline.calc.level));
+                static const char* labels[] = {"HP", "ATK", "DEF", "SPE", "SpA", "SpD"};
+                if (ImGui::Button("All IV = 31")) for (int& v : draft.iv) v = 31;
+                ImGui::SameLine();
+                if (ImGui::Button("Reset draft")) { draft = read_stats(baseline.decoded); confirmed = false; }
+                if (ImGui::BeginTable("party_stats", 3, ImGuiTableFlags_BordersInnerV)) {
+                    ImGui::TableSetupColumn("Stat"); ImGui::TableSetupColumn("IV"); ImGui::TableSetupColumn("EV");
+                    ImGui::TableHeadersRow();
+                    for (int j = 0; j < 6; ++j) {
+                        ImGui::PushID(j);
+                        ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::TextUnformatted(labels[j]);
+                        ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-1);
+                        ImGui::InputInt("##iv", &draft.iv[j], 1, 5);
+                        draft.iv[j] = std::clamp(draft.iv[j], 0, 31);
+                        ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-1);
+                        ImGui::InputInt("##ev", &draft.ev[j], 1, 10);
+                        draft.ev[j] = std::clamp(draft.ev[j], 0, 252);
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
                 }
-                for (int j = 0; j < 4; j++) {
-                    s_partyData.moves[j] = b.waza[j];
+                int total = 0; for (int v : draft.ev) total += v;
+                ImGui::Text("EV total: %d / 510", total);
+                ImGui::Checkbox("I am outside battle and have a save backup", &confirmed);
+                ImGui::BeginDisabled(!confirmed || !valid(draft) || equal(read_stats(baseline.decoded), draft));
+                if (ImGui::Button("Apply IV/EV once")) {
+                    confirmed = false;
+                    auto party = cmn::GameData::GetPlayerParty();
+                    status = "Party or selected Pokemon changed. Reload.";
+                    if (party.m_ptr && party.m_ptr->vtable && party.m_ptr->vtable->GetMemberPtr) {
+                        auto member = party.m_ptr->GetMemberPtr(slot);
+                        if (member.m_ptr && member.m_ptr->fields.m_pp) {
+                            auto pp = member.m_ptr->fields.m_pp->castTo<CoreParam>();
+                            if (reinterpret_cast<uintptr_t>(pp->fields.m_accessor) == loadedAccessor) {
+                                const char* error = commit(pp, baseline, draft);
+                                status = error ? error : "Applied once. Check game stats before saving.";
+                            }
+                        }
+                    }
+                    // Every new transaction requires an explicit fresh read.
+                    loadedSlot = -1;
                 }
-
-                auto builder = Builder::single();
-                PokemonEditor(&s_partyData, builder, true);
-                builder.render();
-
-                if (!enabled && !isFixPressed) {
-                    acc->EndFastMode();
-                    return;
-                };
-
-                if (s_partyData.forceShiny) {
-                    a.colorRnd = pml::pokepara::CalcTool::CorrectColorRndForRare(a.id, a.colorRnd);
-                } else {
-                    a.colorRnd = pml::pokepara::CalcTool::CorrectColorRndForNotRare(a.id, a.colorRnd);
-                }
-                a.isOybn = s_partyData.forceAlpha;
-                a.monsno = s_partyData.species;
-                a.formno = s_partyData.form;
-                a.sex = s_partyData.sex;
-                a.ability = s_partyData.ability;
-                a.natureMint = s_partyData.nature;
-                if (s_partyData.level != oldLevel) {
-                    auto exp = pml::personal::PersonalSystem::GetMinExp(s_partyData.species, s_partyData.form, s_partyData.level);
-                    a.exp = exp;
-                }
-                acc->SetLevel(s_partyData.level);
-                b.ivHp = s_partyData.iv[0];
-                b.ivAtk = s_partyData.iv[1];
-                b.ivDef = s_partyData.iv[2];
-                b.ivSpd = s_partyData.iv[3];
-                b.ivSpAtk = s_partyData.iv[4];
-                b.ivSpDef = s_partyData.iv[5];
-                for (int j = 0; j < 6; j++) {
-                    a.ev[j] = s_partyData.ev[j];
-                }
-                for (int j = 0; j < 4; j++) {
-                    b.waza[j] = s_partyData.moves[j];
-                }
-
-                pp->UpdateCalcDatas(true);
-
-                // Fix checksum to prevent bad egg
-                acc->EndFastMode();
+                ImGui::EndDisabled();
             });
         });
 
