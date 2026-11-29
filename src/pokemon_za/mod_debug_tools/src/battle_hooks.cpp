@@ -118,6 +118,9 @@ namespace {
     constexpr uintptr_t kDamageTail = 0x00E42160;
     constexpr uintptr_t kOriginalHpWrite = 0x00E52008;
     constexpr uintptr_t kHpSetterEntry = 0x00E51EC0;
+    constexpr uintptr_t kHpAbsoluteEntry = 0x00733450;
+    constexpr uintptr_t kHpIncreaseEntry = 0x00A6D594;
+    constexpr uintptr_t kHpRefreshEntry = 0x00619490;
     constexpr unsigned char kBuildId[16] = {
         0xB1, 0xF1, 0x2F, 0xD9, 0x19, 0xEA, 0xE8, 0x6A,
         0xB8, 0xA9, 0x78, 0x31, 0x76, 0x77, 0xE6, 0x4B
@@ -135,6 +138,79 @@ namespace {
     uint32_t hpSetterZero = 0;
     bool hpSetterReady = false;
 
+    // Compare pointer values only. Sample the party once, on the UI thread
+    // when the user enables tracing outside battle. Never dereference saved
+    // pointers in the HP hooks. A match is evidence, not ownership proof.
+    uintptr_t tracedPartyParam[6]{};
+    uintptr_t tracedPartyAccessor[6]{};
+    struct PathTrace { uint32_t calls, matches, zeros, matchZeros; };
+    PathTrace setterTrace{}, absoluteTrace{}, increaseTrace{}, refreshTrace{};
+
+    void resetPathTrace(PathTrace& t) {
+        __atomic_store_n(&t.calls, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&t.matches, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&t.zeros, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&t.matchZeros, 0u, __ATOMIC_RELAXED);
+    }
+
+    void samplePartyForTrace() {
+        for (int i = 0; i < 6; ++i) {
+            __atomic_store_n(&tracedPartyParam[i], uintptr_t{0}, __ATOMIC_RELAXED);
+            __atomic_store_n(&tracedPartyAccessor[i], uintptr_t{0}, __ATOMIC_RELAXED);
+        }
+        auto party = cmn::GameData::GetPlayerParty();
+        if (!party.m_ptr || !party.m_ptr->vtable || !party.m_ptr->vtable->GetMemberPtr) {
+            hk::diag::logLine("Phase2A HP path: party unavailable");
+            return;
+        }
+        for (int i = 0; i < 6; ++i) {
+            auto member = party.m_ptr->GetMemberPtr(i);
+            if (!member.m_ptr || !member.m_ptr->fields.m_pp) continue;
+            auto* pp = member.m_ptr->fields.m_pp;
+            auto* core = pp->castTo<pml::pokepara::CoreParam>();
+            if (!core || !core->fields.m_accessor) continue;
+            const auto param = reinterpret_cast<uintptr_t>(pp);
+            const auto accessor = reinterpret_cast<uintptr_t>(core->fields.m_accessor);
+            __atomic_store_n(&tracedPartyParam[i], param, __ATOMIC_RELAXED);
+            __atomic_store_n(&tracedPartyAccessor[i], accessor, __ATOMIC_RELAXED);
+            hk::diag::logLine("Phase2A HP path party slot=%d param=0x%zx accessor=0x%zx", i,
+                static_cast<size_t>(param), static_cast<size_t>(accessor));
+        }
+    }
+
+    void tracePath(PathTrace& t, const char* name, const void* self, uint32_t arg,
+                   bool isAccessor, bool hasArg) {
+        if (!__atomic_load_n(&hpProtection, __ATOMIC_ACQUIRE)) return;
+        const auto call = __atomic_add_fetch(&t.calls, 1u, __ATOMIC_RELAXED);
+        int slot = -1;
+        const auto ptr = reinterpret_cast<uintptr_t>(self);
+        if (ptr) {
+            for (int i = 0; i < 6; ++i) {
+                const auto saved = __atomic_load_n(isAccessor ? &tracedPartyAccessor[i] :
+                    &tracedPartyParam[i], __ATOMIC_RELAXED);
+                if (ptr == saved) { slot = i; break; }
+            }
+        }
+        if (hasArg && arg == 0) __atomic_add_fetch(&t.zeros, 1u, __ATOMIC_RELAXED);
+        uint32_t match = 0;
+        if (slot >= 0) {
+            match = __atomic_add_fetch(&t.matches, 1u, __ATOMIC_RELAXED);
+            if (hasArg && arg == 0) __atomic_add_fetch(&t.matchZeros, 1u, __ATOMIC_RELAXED);
+        }
+        if (call <= 12u || (match && match <= 24u)) {
+            hk::diag::logLine("Phase2A HP path %s call=%u self=0x%zx slot=%d arg=%u hasArg=%u",
+                name, call, static_cast<size_t>(ptr), slot, arg, static_cast<unsigned>(hasArg));
+        }
+    }
+
+    void logPathTrace(const char* event, const char* name, PathTrace& t) {
+        hk::diag::logLine("Phase2A HP path %s %s: calls=%u matched=%u zero=%u matchedZero=%u",
+            event, name, __atomic_load_n(&t.calls, __ATOMIC_RELAXED),
+            __atomic_load_n(&t.matches, __ATOMIC_RELAXED),
+            __atomic_load_n(&t.zeros, __ATOMIC_RELAXED),
+            __atomic_load_n(&t.matchZeros, __ATOMIC_RELAXED));
+    }
+
     void logHpDiag(const char* event) {
         hk::diag::logLine("Phase2A HP diag %s: calls=%u nonzero=%u matched=%u unmatched=%u",
             event,
@@ -146,6 +222,10 @@ namespace {
             event, static_cast<unsigned>(__atomic_load_n(&hpSetterReady, __ATOMIC_ACQUIRE)),
             __atomic_load_n(&hpSetterCalls, __ATOMIC_RELAXED),
             __atomic_load_n(&hpSetterZero, __ATOMIC_RELAXED));
+        logPathTrace(event, "setter", setterTrace);
+        logPathTrace(event, "absolute", absoluteTrace);
+        logPathTrace(event, "increase", increaseTrace);
+        logPathTrace(event, "refresh", refreshTrace);
     }
 
     struct PartyCheckGuard {
@@ -202,7 +282,23 @@ namespace {
                 hk::diag::logLine("Phase2A HP setter hit %u: accessor=0x%zx hp=%u",
                     call, reinterpret_cast<size_t>(self), hp);
         }
+        tracePath(setterTrace, "setter", self, hp, true, true);
         HpSetterProbe.orig(self, hp);
+    });
+
+    // Verified tail branches into the accessor setter at +7334f0,
+    // +a6d640, +61950c/+619528. All hooks forward unchanged arguments.
+    HkTrampoline<void, void*, uint32_t> HpAbsoluteProbe = hk::hook::trampoline([](void* self, uint32_t hp) {
+        tracePath(absoluteTrace, "absolute", self, hp, false, true);
+        HpAbsoluteProbe.orig(self, hp);
+    });
+    HkTrampoline<void, void*, uint32_t> HpIncreaseProbe = hk::hook::trampoline([](void* self, uint32_t amount) {
+        tracePath(increaseTrace, "increase", self, amount, false, true);
+        HpIncreaseProbe.orig(self, amount);
+    });
+    HkTrampoline<void, void*> HpRefreshProbe = hk::hook::trampoline([](void* self) {
+        tracePath(refreshTrace, "refresh", self, 0u, false, false);
+        HpRefreshProbe.orig(self);
     });
 
     void installPartyDamageHook() {
@@ -251,6 +347,16 @@ namespace {
             {kHpSetterEntry + 12, 0xA9034FF4},
             {kHpSetterEntry + 24, 0x2A0103F5},
             {kOriginalHpWrite + 4, 0x79006515},
+            {kHpAbsoluteEntry, 0xA9BD7BFD},
+            {kHpAbsoluteEntry + 16, 0x2A0103F4},
+            {0x007334F0, 0x141C7A74},
+            {kHpIncreaseEntry, 0xA9BD7BFD},
+            {kHpIncreaseEntry + 16, 0x2A0103F4},
+            {0x00A6D640, 0x140F9220},
+            {kHpRefreshEntry, 0xA9BE7BFD},
+            {kHpRefreshEntry + 12, 0xAA0003F3},
+            {0x0061950C, 0x1420E26D},
+            {0x00619528, 0x1420E266},
         };
         for (const auto& check : checks) {
             const auto actual = readWord(check.offset);
@@ -269,9 +375,15 @@ namespace {
         hk::diag::logLine("Phase2A HP setter probe: %s (result 0x%x)",
             setterResult.succeeded() ? "ready" : "failed", setterResult.getValue());
         __atomic_store_n(&hpSetterReady, setterResult.succeeded(), __ATOMIC_RELEASE);
-        __atomic_store_n(&hpHookReady, result.succeeded() && setterResult.succeeded(), __ATOMIC_RELEASE);
-        __atomic_store_n(&hpHookStatus, result.succeeded() && setterResult.succeeded() ?
-            "ready" : "diagnostic hook install failed", __ATOMIC_RELEASE);
+        const auto absResult = HpAbsoluteProbe.installAtOffset(module, kHpAbsoluteEntry);
+        const auto incResult = HpIncreaseProbe.installAtOffset(module, kHpIncreaseEntry);
+        const auto refreshResult = HpRefreshProbe.installAtOffset(module, kHpRefreshEntry);
+        hk::diag::logLine("Phase2A HP path install absolute=0x%x increase=0x%x refresh=0x%x",
+            absResult.getValue(), incResult.getValue(), refreshResult.getValue());
+        const bool ready = result.succeeded() && setterResult.succeeded() &&
+            absResult.succeeded() && incResult.succeeded() && refreshResult.succeeded();
+        __atomic_store_n(&hpHookReady, ready, __ATOMIC_RELEASE);
+        __atomic_store_n(&hpHookStatus, ready ? "ready (trace only)" : "diagnostic hook install failed", __ATOMIC_RELEASE);
     }
 }
 
@@ -292,6 +404,11 @@ void setPhase2PartyHp(bool enabled) {
         __atomic_store_n(&hpDiagUnmatched, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&hpSetterCalls, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&hpSetterZero, 0u, __ATOMIC_RELAXED);
+        resetPathTrace(setterTrace);
+        resetPathTrace(absoluteTrace);
+        resetPathTrace(increaseTrace);
+        resetPathTrace(refreshTrace);
+        samplePartyForTrace();
     }
     __atomic_store_n(&hpProtection, active, __ATOMIC_RELEASE);
     Logger::log("Phase2A party HP protection: %s\n", active ? "on" : "off");
