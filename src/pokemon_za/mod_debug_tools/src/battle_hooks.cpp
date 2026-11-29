@@ -12,6 +12,7 @@
 #include "externals/pml/pokepara/InitialSpec.h"
 #include "externals/pml/pokepara/CalcTool.h"
 #include "externals/ik/TrainerComponent.h"
+#include "party_stats_safe.h"
 
 // Settings
 static bool isMustCapture = false;
@@ -145,6 +146,9 @@ namespace {
     uintptr_t tracedPartyAccessor[6]{};
     struct PathTrace { uint32_t calls, matches, zeros, matchZeros; };
     PathTrace setterTrace{}, absoluteTrace{}, increaseTrace{}, refreshTrace{};
+    uint32_t hpGuardCandidates = 0;
+    uint32_t hpGuardBlocked = 0;
+    uint32_t hpGuardSkipped = 0;
 
     void resetPathTrace(PathTrace& t) {
         __atomic_store_n(&t.calls, 0u, __ATOMIC_RELAXED);
@@ -226,6 +230,10 @@ namespace {
         logPathTrace(event, "absolute", absoluteTrace);
         logPathTrace(event, "increase", increaseTrace);
         logPathTrace(event, "refresh", refreshTrace);
+        hk::diag::logLine("Phase2A HP guard %s: candidates=%u blocked=%u skipped=%u", event,
+            __atomic_load_n(&hpGuardCandidates, __ATOMIC_RELAXED),
+            __atomic_load_n(&hpGuardBlocked, __ATOMIC_RELAXED),
+            __atomic_load_n(&hpGuardSkipped, __ATOMIC_RELAXED));
     }
 
     struct PartyCheckGuard {
@@ -286,11 +294,67 @@ namespace {
         HpSetterProbe.orig(self, hp);
     });
 
-    // Verified tail branches into the accessor setter at +7334f0,
-    // +a6d640, +61950c/+619528. All hooks forward unchanged arguments.
+    // Absolute HP path confirmed in RECOMP runtime logs. Only intervene on
+    // a sampled AND currently owned party parameter. Read a checked private
+    // snapshot; never decrypt the live object or write its serialized fields.
+    uint32_t protectAbsoluteHp(void* self, uint32_t requested) {
+        if (!self || requested > 0xffffu ||
+            !__atomic_load_n(&hpProtection, __ATOMIC_ACQUIRE)) return requested;
+        const auto ptr = reinterpret_cast<uintptr_t>(self);
+        bool sampled = false;
+        for (int i = 0; i < 6; ++i) {
+            if (ptr == __atomic_load_n(&tracedPartyParam[i], __ATOMIC_RELAXED)) {
+                sampled = true;
+                break;
+            }
+        }
+        if (!sampled || __atomic_test_and_set(&checkingParty, __ATOMIC_ACQUIRE)) return requested;
+        PartyCheckGuard guard;
+        const auto candidate = __atomic_add_fetch(&hpGuardCandidates, 1u, __ATOMIC_RELAXED);
+        auto party = cmn::GameData::GetPlayerParty();
+        if (party.m_ptr && party.m_ptr->vtable && party.m_ptr->vtable->GetMemberPtr) {
+            for (int i = 0; i < 6; ++i) {
+                auto member = party.m_ptr->GetMemberPtr(i);
+                if (!member.m_ptr || !member.m_ptr->fields.m_pp ||
+                    static_cast<const void*>(member.m_ptr->fields.m_pp) != self) continue;
+                auto* core = member.m_ptr->fields.m_pp->castTo<pml::pokepara::CoreParam>();
+                if (!core || !core->fields.m_accessor) break;
+                auto* acc = core->fields.m_accessor;
+                za_party_stats::Snapshot snap{};
+                if (!za_party_stats::snapshot(acc, snap)) break;
+                const auto& a = snap.decoded.GetCoreDataBlockA();
+                const auto& b = snap.decoded.GetCoreDataBlockB();
+                const uint32_t current = b.hp;
+                const uint32_t maxHp = snap.calc.maxHp;
+                if (b.egg || a.monsno < 1 || a.monsno > 1025 ||
+                    !maxHp || current > maxHp || snap.calc.level < 1 || snap.calc.level > 100) break;
+                // Do not revive a fainted Pokemon, block healing, or force max HP.
+                // Leave the native setter responsible for all actual writes.
+                const bool block = current > 0 && requested < current &&
+                    __atomic_load_n(&hpProtection, __ATOMIC_ACQUIRE);
+                if (block) {
+                    const auto n = __atomic_add_fetch(&hpGuardBlocked, 1u, __ATOMIC_RELAXED);
+                    if (n <= 24u)
+                        hk::diag::logLine("Phase2A HP guard blocked slot=%d old=%u requested=%u max=%u",
+                            i, current, requested, maxHp);
+                    return current;
+                }
+                if (candidate <= 24u)
+                    hk::diag::logLine("Phase2A HP guard pass slot=%d old=%u requested=%u max=%u",
+                        i, current, requested, maxHp);
+                return requested;
+            }
+        }
+        const auto skipped = __atomic_add_fetch(&hpGuardSkipped, 1u, __ATOMIC_RELAXED);
+        if (skipped <= 8u)
+            hk::diag::logLine("Phase2A HP guard skipped: ownership or snapshot unavailable");
+        return requested;
+    }
+
+    // Only the absolute path adjusts arguments. All writes still use native code.
     HkTrampoline<void, void*, uint32_t> HpAbsoluteProbe = hk::hook::trampoline([](void* self, uint32_t hp) {
         tracePath(absoluteTrace, "absolute", self, hp, false, true);
-        HpAbsoluteProbe.orig(self, hp);
+        HpAbsoluteProbe.orig(self, protectAbsoluteHp(self, hp));
     });
     HkTrampoline<void, void*, uint32_t> HpIncreaseProbe = hk::hook::trampoline([](void* self, uint32_t amount) {
         tracePath(increaseTrace, "increase", self, amount, false, true);
@@ -383,7 +447,7 @@ namespace {
         const bool ready = result.succeeded() && setterResult.succeeded() &&
             absResult.succeeded() && incResult.succeeded() && refreshResult.succeeded();
         __atomic_store_n(&hpHookReady, ready, __ATOMIC_RELEASE);
-        __atomic_store_n(&hpHookStatus, ready ? "ready (trace only)" : "diagnostic hook install failed", __ATOMIC_RELEASE);
+        __atomic_store_n(&hpHookStatus, ready ? "ready (absolute guard test)" : "diagnostic hook install failed", __ATOMIC_RELEASE);
     }
 }
 
@@ -408,6 +472,9 @@ void setPhase2PartyHp(bool enabled) {
         resetPathTrace(absoluteTrace);
         resetPathTrace(increaseTrace);
         resetPathTrace(refreshTrace);
+        __atomic_store_n(&hpGuardCandidates, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&hpGuardBlocked, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&hpGuardSkipped, 0u, __ATOMIC_RELAXED);
         samplePartyForTrace();
     }
     __atomic_store_n(&hpProtection, active, __ATOMIC_RELEASE);
