@@ -119,6 +119,9 @@ namespace {
     constexpr uintptr_t kDamageTail = 0x00E42160;
     constexpr uintptr_t kOriginalHpWrite = 0x00E52008;
     constexpr uintptr_t kHpSetterEntry = 0x00E51EC0;
+    constexpr uintptr_t kHpGetterEntry = 0x00E48820;
+    using NativeHpGetter = uint32_t (*)(pml::pokepara::Accessor*);
+    NativeHpGetter nativeHpGetter = nullptr;
     constexpr uintptr_t kHpAbsoluteEntry = 0x00733450;
     constexpr uintptr_t kHpIncreaseEntry = 0x00A6D594;
     constexpr uintptr_t kHpRefreshEntry = 0x00619490;
@@ -149,6 +152,8 @@ namespace {
     uint32_t hpGuardCandidates = 0;
     uint32_t hpGuardBlocked = 0;
     uint32_t hpGuardSkipped = 0;
+    uint32_t hpGuardNativeReads = 0;
+    uint32_t hpGuardReadFailures = 0;
 
     void resetPathTrace(PathTrace& t) {
         __atomic_store_n(&t.calls, 0u, __ATOMIC_RELAXED);
@@ -234,6 +239,9 @@ namespace {
             __atomic_load_n(&hpGuardCandidates, __ATOMIC_RELAXED),
             __atomic_load_n(&hpGuardBlocked, __ATOMIC_RELAXED),
             __atomic_load_n(&hpGuardSkipped, __ATOMIC_RELAXED));
+        hk::diag::logLine("Phase2A HP native read %s: fallback=%u failed=%u", event,
+            __atomic_load_n(&hpGuardNativeReads, __ATOMIC_RELAXED),
+            __atomic_load_n(&hpGuardReadFailures, __ATOMIC_RELAXED));
     }
 
     struct PartyCheckGuard {
@@ -294,6 +302,47 @@ namespace {
         HpSetterProbe.orig(self, hp);
     });
 
+    // A private snapshot of an already-decoded fast-mode accessor is used
+    // only to validate identity and bounds, never to write anything. The
+    // native HP getter (which owns its accessor lock) obtains current HP.
+    // The checksum may intentionally be stale in a native fast-mode session.
+    bool readFastModeHp(pml::pokepara::Accessor* acc, uint32_t& current, uint32_t& maxHp) {
+        using namespace za_party_stats;
+        if (!acc || !nativeHpGetter || !acc->coreData || !acc->calcData ||
+            read_flag(&acc->isEncoded) || !read_flag(&acc->isFastMode)) return false;
+        auto* core = acc->coreData;
+        auto* calc = acc->calcData;
+        CoreData a{}, b{};
+        CalcData c{}, d{};
+        copy_live(&a, core, sizeof(a));
+        copy_live(&c, calc, sizeof(c));
+        copy_live(&b, core, sizeof(b));
+        copy_live(&d, calc, sizeof(d));
+        if (acc->coreData != core || acc->calcData != calc ||
+            read_flag(&acc->isEncoded) || !read_flag(&acc->isFastMode) ||
+            std::memcmp(&a, &b, sizeof(a)) || std::memcmp(&c, &d, sizeof(c)) ||
+            a.badEgg || a.GetCoreDataBlockB().egg ||
+            a.GetCoreDataBlockA().monsno < 1 || a.GetCoreDataBlockA().monsno > 1025 ||
+            c.level < 1 || c.level > 100 || !c.maxHp ||
+            a.GetCoreDataBlockB().hp > c.maxHp) return false;
+        const auto hp = nativeHpGetter(acc);
+        // If the identity/state changed while the getter held its lock,
+        // defer to the native game path. Do not repair or force a write.
+        CoreData after{};
+        CalcData afterCalc{};
+        if (acc->coreData != core || acc->calcData != calc ||
+            read_flag(&acc->isEncoded) || !read_flag(&acc->isFastMode)) return false;
+        copy_live(&after, core, sizeof(after));
+        copy_live(&afterCalc, calc, sizeof(afterCalc));
+        if (acc->coreData != core || acc->calcData != calc ||
+            read_flag(&acc->isEncoded) || !read_flag(&acc->isFastMode) ||
+            std::memcmp(&a, &after, sizeof(a)) || std::memcmp(&c, &afterCalc, sizeof(c)) ||
+            hp != after.GetCoreDataBlockB().hp || hp > c.maxHp) return false;
+        current = hp;
+        maxHp = c.maxHp;
+        return true;
+    }
+
     // Absolute HP path confirmed in RECOMP runtime logs. Only intervene on
     // a sampled AND currently owned party parameter. Read a checked private
     // snapshot; never decrypt the live object or write its serialized fields.
@@ -321,13 +370,27 @@ namespace {
                 if (!core || !core->fields.m_accessor) break;
                 auto* acc = core->fields.m_accessor;
                 za_party_stats::Snapshot snap{};
-                if (!za_party_stats::snapshot(acc, snap)) break;
-                const auto& a = snap.decoded.GetCoreDataBlockA();
-                const auto& b = snap.decoded.GetCoreDataBlockB();
-                const uint32_t current = b.hp;
-                const uint32_t maxHp = snap.calc.maxHp;
-                if (b.egg || a.monsno < 1 || a.monsno > 1025 ||
-                    !maxHp || current > maxHp || snap.calc.level < 1 || snap.calc.level > 100) break;
+                uint32_t current = 0, maxHp = 0;
+                if (za_party_stats::snapshot(acc, snap)) {
+                    const auto& a = snap.decoded.GetCoreDataBlockA();
+                    const auto& b = snap.decoded.GetCoreDataBlockB();
+                    current = b.hp;
+                    maxHp = snap.calc.maxHp;
+                    if (b.egg || a.monsno < 1 || a.monsno > 1025 ||
+                        !maxHp || current > maxHp || snap.calc.level < 1 || snap.calc.level > 100) break;
+                } else if (reinterpret_cast<uintptr_t>(acc) ==
+                        __atomic_load_n(&tracedPartyAccessor[i], __ATOMIC_RELAXED) &&
+                        readFastModeHp(acc, current, maxHp)) {
+                    const auto n = __atomic_add_fetch(&hpGuardNativeReads, 1u, __ATOMIC_RELAXED);
+                    if (n <= 16u) hk::diag::logLine("Phase2A HP native fallback slot=%d hp=%u max=%u requested=%u",
+                        i, current, maxHp, requested);
+                } else {
+                    const auto n = __atomic_add_fetch(&hpGuardReadFailures, 1u, __ATOMIC_RELAXED);
+                    if (n <= 24u) hk::diag::logLine("Phase2A HP native fallback unavailable slot=%d encoded=%u fast=%u requested=%u",
+                        i, static_cast<unsigned>(za_party_stats::read_flag(&acc->isEncoded)),
+                        static_cast<unsigned>(za_party_stats::read_flag(&acc->isFastMode)), requested);
+                    break;
+                }
                 // Do not revive a fainted Pokemon, block healing, or force max HP.
                 // Leave the native setter responsible for all actual writes.
                 const bool block = current > 0 && requested < current &&
@@ -405,6 +468,11 @@ namespace {
             {kDamageSubtract, 0x6B140108},
             {kDamageTail, 0x14003F58},
             {kOriginalHpWrite, 0x91002108},
+            {kHpGetterEntry, 0xA9BC7BFD},
+            {kHpGetterEntry + 0x18, 0xAA0003F4},
+            {0x00E4896C, 0x79406535},
+            {0x00E48994, 0x79406535},
+            {0x00E48A20, 0x2A1503E0},
             {kHpSetterEntry, 0xA9BC7BFD},
             {kHpSetterEntry + 4, 0xA9015FF8},
             {kHpSetterEntry + 8, 0xA90257F6},
@@ -431,6 +499,7 @@ namespace {
                 return;
             }
         }
+        nativeHpGetter = reinterpret_cast<NativeHpGetter>(base + kHpGetterEntry);
         const auto result = PartyDamageHook.installAtOffset(module, kDamageEntry);
         hk::diag::logLine("Phase2A HP: hook installation %s (result 0x%x)",
             result.succeeded() ? "ready" : "failed", result.getValue());
@@ -447,7 +516,7 @@ namespace {
         const bool ready = result.succeeded() && setterResult.succeeded() &&
             absResult.succeeded() && incResult.succeeded() && refreshResult.succeeded();
         __atomic_store_n(&hpHookReady, ready, __ATOMIC_RELEASE);
-        __atomic_store_n(&hpHookStatus, ready ? "ready (absolute guard test)" : "diagnostic hook install failed", __ATOMIC_RELEASE);
+        __atomic_store_n(&hpHookStatus, ready ? "ready (fast-mode HP guard test)" : "diagnostic hook install failed", __ATOMIC_RELEASE);
     }
 }
 
@@ -475,6 +544,8 @@ void setPhase2PartyHp(bool enabled) {
         __atomic_store_n(&hpGuardCandidates, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&hpGuardBlocked, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&hpGuardSkipped, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&hpGuardNativeReads, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&hpGuardReadFailures, 0u, __ATOMIC_RELAXED);
         samplePartyForTrace();
     }
     __atomic_store_n(&hpProtection, active, __ATOMIC_RELEASE);
