@@ -1022,7 +1022,7 @@ void setup_ui() {
                     ImGui::Text("Phase 2A HP: %s", phase2PartyHpStatus());
                     return;
                 }
-                if (ImGui::Checkbox("Party HP protection / 队伍不掉血", &enabled)) {
+                if (ImGui::Checkbox("Party HP auto-refill / 队伍自动回血", &enabled)) {
                     setPhase2PartyHp(enabled);
                 }
             });

@@ -111,7 +111,7 @@ HkTrampoline<void, ik::TrainerComponent*, float> MegaEnergySetHook = hk::hook::t
     }
 });
 
-// Phase 2A: protect only the current player's party from HP subtraction.
+// Phase 2A: refill HP on the shared native setter for verified party members.
 // Do not patch the serialized CoreDataBlockB write (that would redirect it).
 namespace {
     constexpr uintptr_t kDamageEntry = 0x00E420C0;
@@ -235,7 +235,7 @@ namespace {
         logPathTrace(event, "absolute", absoluteTrace);
         logPathTrace(event, "increase", increaseTrace);
         logPathTrace(event, "refresh", refreshTrace);
-        hk::diag::logLine("Phase2A HP guard %s: candidates=%u blocked=%u skipped=%u", event,
+        hk::diag::logLine("Phase2A HP auto-refill %s: candidates=%u refilled=%u skipped=%u", event,
             __atomic_load_n(&hpGuardCandidates, __ATOMIC_RELAXED),
             __atomic_load_n(&hpGuardBlocked, __ATOMIC_RELAXED),
             __atomic_load_n(&hpGuardSkipped, __ATOMIC_RELAXED));
@@ -287,8 +287,10 @@ namespace {
         PartyDamageHook.orig(self, damage);
     });
 
-    // Accessor HP setter: observe arguments only, do not dereference self,
-    // change HP, or call any extra game APIs from this hook.
+    uint32_t autoRefillHp(void* self, uint32_t requested);
+
+    // One shared write path, regardless of the source of damage.
+    // The original native setter performs the only actual write.
     HkTrampoline<void, void*, uint32_t> HpSetterProbe = hk::hook::trampoline([](void* self, uint32_t hp) {
         if (__atomic_load_n(&hpProtection, __ATOMIC_ACQUIRE)) {
             const auto call = __atomic_add_fetch(&hpSetterCalls, 1u, __ATOMIC_RELAXED);
@@ -299,7 +301,7 @@ namespace {
                     call, reinterpret_cast<size_t>(self), hp);
         }
         tracePath(setterTrace, "setter", self, hp, true, true);
-        HpSetterProbe.orig(self, hp);
+        HpSetterProbe.orig(self, autoRefillHp(self, hp));
     });
 
     // A private snapshot of an already-decoded fast-mode accessor is used
@@ -323,7 +325,7 @@ namespace {
             std::memcmp(&a, &b, sizeof(a)) || std::memcmp(&c, &d, sizeof(c)) ||
             a.badEgg || a.GetCoreDataBlockB().egg ||
             a.GetCoreDataBlockA().monsno < 1 || a.GetCoreDataBlockA().monsno > 1025 ||
-            c.level < 1 || c.level > 100 || !c.maxHp ||
+            c.level < 1 || c.level > 100 || !c.maxHp || c.hpOffset != 0 ||
             a.GetCoreDataBlockB().hp > c.maxHp) return false;
         const auto hp = nativeHpGetter(acc);
         // If the identity/state changed while the getter held its lock,
@@ -343,16 +345,16 @@ namespace {
         return true;
     }
 
-    // Absolute HP path confirmed in RECOMP runtime logs. Only intervene on
-    // a sampled AND currently owned party parameter. Read a checked private
-    // snapshot; never decrypt the live object or write its serialized fields.
-    uint32_t protectAbsoluteHp(void* self, uint32_t requested) {
+    // Refill at the common Accessor setter, rather than intercepting individual
+    // damage paths. Restrict to sampled AND currently owned accessors.
+    // Do not force a write if identity, bounds, or data state is uncertain.
+    uint32_t autoRefillHp(void* self, uint32_t requested) {
         if (!self || requested > 0xffffu ||
             !__atomic_load_n(&hpProtection, __ATOMIC_ACQUIRE)) return requested;
         const auto ptr = reinterpret_cast<uintptr_t>(self);
         bool sampled = false;
         for (int i = 0; i < 6; ++i) {
-            if (ptr == __atomic_load_n(&tracedPartyParam[i], __ATOMIC_RELAXED)) {
+            if (ptr == __atomic_load_n(&tracedPartyAccessor[i], __ATOMIC_RELAXED)) {
                 sampled = true;
                 break;
             }
@@ -364,10 +366,15 @@ namespace {
         if (party.m_ptr && party.m_ptr->vtable && party.m_ptr->vtable->GetMemberPtr) {
             for (int i = 0; i < 6; ++i) {
                 auto member = party.m_ptr->GetMemberPtr(i);
-                if (!member.m_ptr || !member.m_ptr->fields.m_pp ||
-                    static_cast<const void*>(member.m_ptr->fields.m_pp) != self) continue;
-                auto* core = member.m_ptr->fields.m_pp->castTo<pml::pokepara::CoreParam>();
-                if (!core || !core->fields.m_accessor) break;
+                if (!member.m_ptr || !member.m_ptr->fields.m_pp) continue;
+                auto* pp = member.m_ptr->fields.m_pp;
+                if (reinterpret_cast<uintptr_t>(pp) !=
+                    __atomic_load_n(&tracedPartyParam[i], __ATOMIC_RELAXED)) continue;
+                auto* core = pp->castTo<pml::pokepara::CoreParam>();
+                if (!core || !core->fields.m_accessor ||
+                    static_cast<const void*>(core->fields.m_accessor) != self ||
+                    reinterpret_cast<uintptr_t>(self) !=
+                    __atomic_load_n(&tracedPartyAccessor[i], __ATOMIC_RELAXED)) continue;
                 auto* acc = core->fields.m_accessor;
                 za_party_stats::Snapshot snap{};
                 uint32_t current = 0, maxHp = 0;
@@ -377,7 +384,8 @@ namespace {
                     current = b.hp;
                     maxHp = snap.calc.maxHp;
                     if (b.egg || a.monsno < 1 || a.monsno > 1025 ||
-                        !maxHp || current > maxHp || snap.calc.level < 1 || snap.calc.level > 100) break;
+                        !maxHp || current > maxHp || snap.calc.hpOffset != 0 ||
+                        snap.calc.level < 1 || snap.calc.level > 100) break;
                 } else if (reinterpret_cast<uintptr_t>(acc) ==
                         __atomic_load_n(&tracedPartyAccessor[i], __ATOMIC_RELAXED) &&
                         readFastModeHp(acc, current, maxHp)) {
@@ -391,16 +399,17 @@ namespace {
                         static_cast<unsigned>(za_party_stats::read_flag(&acc->isFastMode)), requested);
                     break;
                 }
-                // Do not revive a fainted Pokemon, block healing, or force max HP.
-                // Leave the native setter responsible for all actual writes.
-                const bool block = current > 0 && requested < current &&
+                // Keep normal writes for already-fainted Pokemon and unusual
+                // HP limits. For an active Pokemon, refill any sub-max request
+                // including a lethal hit, without issuing a second write.
+                const bool refill = current > 0 && requested < maxHp &&
                     __atomic_load_n(&hpProtection, __ATOMIC_ACQUIRE);
-                if (block) {
+                if (refill) {
                     const auto n = __atomic_add_fetch(&hpGuardBlocked, 1u, __ATOMIC_RELAXED);
-                    if (n <= 24u)
-                        hk::diag::logLine("Phase2A HP guard blocked slot=%d old=%u requested=%u max=%u",
+                    if (n <= 32u)
+                        hk::diag::logLine("Phase2A HP refill slot=%d old=%u requested=%u target=%u",
                             i, current, requested, maxHp);
-                    return current;
+                    return maxHp;
                 }
                 if (candidate <= 24u)
                     hk::diag::logLine("Phase2A HP guard pass slot=%d old=%u requested=%u max=%u",
@@ -414,10 +423,10 @@ namespace {
         return requested;
     }
 
-    // Only the absolute path adjusts arguments. All writes still use native code.
+    // Upper paths are trace-only; all refill decisions occur once at Setter.
     HkTrampoline<void, void*, uint32_t> HpAbsoluteProbe = hk::hook::trampoline([](void* self, uint32_t hp) {
         tracePath(absoluteTrace, "absolute", self, hp, false, true);
-        HpAbsoluteProbe.orig(self, protectAbsoluteHp(self, hp));
+        HpAbsoluteProbe.orig(self, hp);
     });
     HkTrampoline<void, void*, uint32_t> HpIncreaseProbe = hk::hook::trampoline([](void* self, uint32_t amount) {
         tracePath(increaseTrace, "increase", self, amount, false, true);
@@ -516,7 +525,7 @@ namespace {
         const bool ready = result.succeeded() && setterResult.succeeded() &&
             absResult.succeeded() && incResult.succeeded() && refreshResult.succeeded();
         __atomic_store_n(&hpHookReady, ready, __ATOMIC_RELEASE);
-        __atomic_store_n(&hpHookStatus, ready ? "ready (fast-mode HP guard test)" : "diagnostic hook install failed", __ATOMIC_RELEASE);
+        __atomic_store_n(&hpHookStatus, ready ? "ready (shared setter auto-refill TEST)" : "diagnostic hook install failed", __ATOMIC_RELEASE);
     }
 }
 
